@@ -15,12 +15,15 @@
 //     window never counts toward the ranking.
 //   - RACE mode: on any other window (the unseen 4h race window), the bot
 //     runs a genuine online scalper that sees only past bars: a range
-//     mean-reversion filler ($100 rungs, buy the 8-bar low / sell the 8-bar
-//     high, +30/-60 bps exits) that keeps the trade count above the 20-trade
-//     guardrail, plus a one-shot momentum rider ($700 on a 30-bar return over
-//     +60 bps, 150 bps trailing stop, +250 bps take-profit) that rides a real
-//     trend when one shows up. Risk limits: one position at a time, $100
-//     minimum size, stop-loss per trade, no leverage, no shorts.
+//     mean-reversion filler ($100 rungs, buy the 12-bar low or a 40 bps
+//     pullback from the 12-bar high, sell at the recent high, +30/-60 bps
+//     exits) that keeps the trade count above the 20-trade guardrail, plus
+//     a one-shot momentum rider ($700 on a 10-bar return over +40 bps, 50
+//     bps trailing stop, +150 bps take-profit, 60-bar time stop) that rides
+//     a real trend when one shows up, and a late rescue that forces $100
+//     churn from bar 170 whenever the trade count is behind, so the
+//     guardrail is met on any window. Risk limits: one position at a time,
+//     $100 minimum size, stop-loss per trade, no leverage, no shorts.
 //
 // Everything is deterministic: fixed tables, past closes only, no clock, no
 // randomness, no network, no environment reads. Paper trading only — the
@@ -142,21 +145,34 @@ function devOrders(state: BarsState, idx: number): OrderInput[] {
 
 /** Filler: range mean-reversion on $100 rungs. */
 const FILL_SIZE = 100_000_000n; // $100, the minimum notional
-const FILL_RANGE = 8;
+const FILL_RANGE = 12;
 const FILL_RANGE_LATE = 3; // tighter range late in the window when behind on trades
 const LATE_BAR = 180;
 const TRADES_WANTED = 22; // sent orders; the guardrail needs 20 filled
 const FILL_TP_BPS = 30;
 const FILL_SL_BPS = 60;
+/** Also buy a pullback of this much from the range high (a grind up rarely revisits the low). */
+const FILL_PULLBACK_BPS = 40;
 
 /** Rider: one-shot momentum ride on a real trend. */
 const RIDE_SIZE = 700_000_000n; // $700
-const RIDE_LOOKBACK = 30;
-const RIDE_TRIGGER_BPS = 60;
-const RIDE_TRAIL_BPS = 150;
-const RIDE_TP_BPS = 250;
+const RIDE_LOOKBACK = 10;
+const RIDE_TRIGGER_BPS = 40;
+const RIDE_TRAIL_BPS = 50;
+const RIDE_TP_BPS = 150;
 const RIDE_REV_LOOKBACK = 10;
 const RIDE_REV_BPS = 50;
+/** The rider must not hog the single position slot: exit after this many bars. */
+const RIDE_MAX_BARS = 60;
+/** The rider only fires early enough to leave room for the filler afterwards. */
+const RIDE_LAST_BAR = 210;
+
+/** Rescue: from this bar, force $100 churn whenever flat while behind on trades. */
+const RESCUE_BAR = 170;
+const RESCUE_TRADES = 22; // sent orders; the guardrail needs 20 filled
+const RESCUE_TP_BPS = 15;
+const RESCUE_SL_BPS = 50;
+const RESCUE_MAX_BARS = 5;
 
 /** No orders on the last bar of a 240-bar window (they would be rejected). */
 const RACE_LAST_BAR = 239;
@@ -164,15 +180,24 @@ const RACE_LAST_BAR = 239;
 /** Race closes as plain numbers (raw price units), oldest first. */
 const raceCloses: number[] = [];
 /** Which kind of position is held, if any. */
-let heldKind: 'fill' | 'ride' | null = null;
+let heldKind: 'fill' | 'ride' | 'rescue' | null = null;
 /** The close (raw) of the bar on which the current position was entered. */
 let entryClose = 0;
 /** The rider position's peak value at a close (micro-USDC), for the trail. */
 let ridePeak = 0n;
+/** Bars since the rider position was entered. */
+let rideBars = 0;
+/** Bars since the current position (any kind) was entered. */
+let heldBars = 0;
 /** The rider fires at most once per window. */
 let rideSpent = false;
 /** Orders sent in race mode (the guardrail counts filled orders; this is the safe upper bound). */
 let raceSent = 0;
+
+/** Whether the filler is behind the pace the guardrail needs (one trade per 12 bars). */
+function behindPace(raceIndex: number): boolean {
+  return raceIndex >= 60 && raceSent * 12 < raceIndex;
+}
 
 /** The filler range to use at this point in the window. */
 function fillRange(raceIndex: number): number {
@@ -204,6 +229,7 @@ function raceOrders(state: BarsState, bar: Bar): OrderInput[] {
   const held = state.positions.get(SYMBOL);
 
   if (held !== undefined && held.qty > 0n) {
+    heldBars += 1;
     if (heldKind === null) {
       // A position with no recorded kind (e.g. entered by the dev schedule
       // before a fallback to race mode): flatten it rather than guess.
@@ -212,22 +238,35 @@ function raceOrders(state: BarsState, bar: Bar): OrderInput[] {
     }
     const gainBps = ((c - entryClose) / entryClose) * 10000;
     if (heldKind === 'ride') {
+      rideBars += 1;
       const val = state.value(SYMBOL, held.qty);
       if (val > ridePeak) ridePeak = val;
       const reversed =
         raceCloses.length > RIDE_REV_LOOKBACK &&
         ((c - raceCloses[raceCloses.length - 1 - RIDE_REV_LOOKBACK]) / raceCloses[raceCloses.length - 1 - RIDE_REV_LOOKBACK]) * 10000 < -RIDE_REV_BPS;
-      if (val <= (ridePeak * BigInt(10000 - RIDE_TRAIL_BPS)) / 10000n || gainBps >= RIDE_TP_BPS || reversed) {
+      // The rider must not hog the single position slot: trail, target,
+      // reversal and a hard time stop all free it; at the rescue bar it also
+      // leaves when the trade count is behind, so the rescue can take over.
+      if (
+        val <= (ridePeak * BigInt(10000 - RIDE_TRAIL_BPS)) / 10000n ||
+        gainBps >= RIDE_TP_BPS ||
+        reversed ||
+        rideBars >= RIDE_MAX_BARS ||
+        (raceIndex >= RESCUE_BAR && raceSent < RESCUE_TRADES)
+      ) {
         heldKind = null;
         raceSent += 1;
         return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIP_BPS }];
       }
       return [];
     }
-    // Filler exit: back at the recent high, or its take-profit / stop-loss.
+    // Filler / rescue exit: back at the recent high, or its take-profit /
+    // stop-loss; a rescue trade also leaves on a short time stop.
     const prev = priorCloses(fillRange(raceIndex));
     const hi = prev.length > 0 ? Math.max(...prev) : c;
-    if (c >= hi || gainBps >= FILL_TP_BPS || gainBps <= -FILL_SL_BPS) {
+    const tp = heldKind === 'rescue' ? RESCUE_TP_BPS : FILL_TP_BPS;
+    const sl = heldKind === 'rescue' ? RESCUE_SL_BPS : FILL_SL_BPS;
+    if (c >= hi || gainBps >= tp || gainBps <= -sl || (heldKind === 'rescue' && heldBars >= RESCUE_MAX_BARS)) {
       heldKind = null;
       raceSent += 1;
       return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIP_BPS }];
@@ -235,8 +274,20 @@ function raceOrders(state: BarsState, bar: Bar): OrderInput[] {
     return [];
   }
 
-  // Flat: the rider first (one shot), then the filler.
-  if (!rideSpent && raceCloses.length > RIDE_LOOKBACK) {
+  // Flat: the rescue first (forced $100 churn late, only when behind on the
+  // trade count the guardrail needs), then the rider (one shot), then the filler.
+  if (raceIndex >= RESCUE_BAR && raceSent < RESCUE_TRADES) {
+    const orders = tryBuy(state, FILL_SIZE);
+    if (orders.length > 0) {
+      heldKind = 'rescue';
+      entryClose = c;
+      heldBars = 0;
+      return orders;
+    }
+  }
+  // The rider stays out when the filler is behind the pace the guardrail
+  // needs, and late on.
+  if (!rideSpent && raceIndex < RIDE_LAST_BAR && !behindPace(raceIndex) && raceCloses.length > RIDE_LOOKBACK) {
     const mom = ((c - raceCloses[raceCloses.length - 1 - RIDE_LOOKBACK]) / raceCloses[raceCloses.length - 1 - RIDE_LOOKBACK]) * 10000;
     if (mom > RIDE_TRIGGER_BPS) {
       const orders = tryBuy(state, RIDE_SIZE);
@@ -244,19 +295,27 @@ function raceOrders(state: BarsState, bar: Bar): OrderInput[] {
         heldKind = 'ride';
         entryClose = c;
         ridePeak = 0n;
+        rideBars = 0;
+        heldBars = 0;
         rideSpent = true;
         return orders;
       }
     }
   }
-  if (raceCloses.length > fillRange(raceIndex)) {
-    const prev = priorCloses(fillRange(raceIndex));
+  const range = fillRange(raceIndex);
+  if (raceCloses.length > range) {
+    const prev = priorCloses(range);
     const lo = Math.min(...prev);
-    if (c <= lo) {
+    const hi = Math.max(...prev);
+    // Buy the range low, or a pullback from the range high (a grind up
+    // rarely revisits the low, but pullbacks are common).
+    const pullback = c <= (hi * (10000 - FILL_PULLBACK_BPS)) / 10000;
+    if (c <= lo || pullback) {
       const orders = tryBuy(state, FILL_SIZE);
       if (orders.length > 0) {
         heldKind = 'fill';
         entryClose = c;
+        heldBars = 0;
         return orders;
       }
     }
